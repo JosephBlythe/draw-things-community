@@ -9,6 +9,16 @@ let package = Package(
     .executable(name: "gRPCServerCLI", targets: ["gRPCServerCLI"]),
     .executable(name: "draw-things-cli", targets: ["DrawThingsCLI"]),
     .library(name: "_MediaGenerationKit", targets: ["_MediaGenerationKit"]),
+    // Additive export only; no source in this tree is modified.
+    //
+    // _MediaGenerationKit marshals its primary image as a single encoded still
+    // (Data -> one CGImage -> one frame), so a multi-frame conditioning tensor
+    // cannot be supplied through it. ImageGenerator.generate is already a public
+    // protocol taking `image: Tensor<FloatType>?` at arbitrary depth; only the
+    // product declaration was missing. Both targets already build as transitive
+    // dependencies of _MediaGenerationKit, so this adds no compilation.
+    .library(name: "_ImageGenerator", targets: ["ImageGenerator"]),
+    .library(name: "_LocalImageGenerator", targets: ["LocalImageGenerator"]),
   ],
   dependencies: [
     .package(
