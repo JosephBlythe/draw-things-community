@@ -241,7 +241,7 @@ internal enum MediaGenerationExecutionUtilities {
     }
   }
 
-  private static func hintsToGeneratorHints(_ hints: [MediaGenerationExecutionHint])
+  internal static func hintsToGeneratorHints(_ hints: [MediaGenerationExecutionHint])
     throws -> [(ControlHintType, [(AnyTensor, Float)])]
   {
     try hints.compactMap { hint in
@@ -284,7 +284,7 @@ internal enum MediaGenerationExecutionUtilities {
     return (tensor, mask)
   }
 
-  private static func maskDataToTensor(_ data: Data, width: Int, height: Int) -> Tensor<UInt8>? {
+  internal static func maskDataToTensor(_ data: Data, width: Int, height: Int) -> Tensor<UInt8>? {
     guard
       let cgImage = ImageConverter.cgImage(from: data),
       let bitmapContext = ImageConverter.resize(

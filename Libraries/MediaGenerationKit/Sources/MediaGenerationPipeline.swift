@@ -800,7 +800,7 @@ public struct MediaGenerationPipeline: Sendable {
   /// Canonical resolved model identifier for this pipeline.
   public let model: String
 
-  private let storage: Storage
+  internal let storage: Storage
 
   private init(
     backend: Backend,
@@ -983,7 +983,7 @@ public struct MediaGenerationPipeline: Sendable {
     return MediaGenerationExecutionInputs(image: image, mask: mask, hints: hints)
   }
 
-  fileprivate static func encodedImageData(from input: Input) throws -> Data {
+  internal static func encodedImageData(from input: Input) throws -> Data {
     if let source = input as? MediaGenerationImageDataSource {
       return try source.mediaGenerationEncodedData()
     }
