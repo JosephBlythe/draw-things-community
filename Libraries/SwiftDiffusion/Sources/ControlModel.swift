@@ -496,6 +496,8 @@ extension ControlModel {
   public func hint(
     batchSize: Int, startHeight: Int, startWidth: Int, image: DynamicGraph.Tensor<FloatType>?,
     graph: DynamicGraph, inputs: [(hint: DynamicGraph.Tensor<FloatType>, weight: Float)],
+    controlVideo: DynamicGraph.Tensor<FloatType>? = nil,
+    maskVideo: DynamicGraph.Tensor<FloatType>? = nil,
     cancellation: (@escaping () -> Void) -> Void
   )
     -> [[DynamicGraph.Tensor<FloatType>]]
@@ -556,9 +558,108 @@ extension ControlModel {
               }
               frames[0..<firstFrames, 0..<startHeight, 0..<startWidth, 0..<3] = image
             }
+            // Optional per-frame control/mask video. Both nil = the byte-exact prior path
+            // (an image-only prefix, zeros elsewhere, mask 1 outside the conditioned prefix).
+            // The general construction: `inactive` VAE-encodes the visible/background lane
+            // (video where mask is 0, zeros where mask is 1), `reactive` encodes the subject
+            // lane (video where mask is 1, zeros where mask is 0), and the 32..96 latent
+            // slab is a per-latent-block max of the pixel mask. Ref frames and any
+            // image-conditioned prefix retain their existing treatment.
+            let controlVideoTensor = controlVideo.map { cv -> DynamicGraph.Tensor<FloatType> in
+              var v = cv
+              if v.shape[1] != startHeight || v.shape[2] != startWidth {
+                v = Upsample(
+                  .bilinear, widthScale: Float(startWidth) / Float(v.shape[2]),
+                  heightScale: Float(startHeight) / Float(v.shape[1]))(v)
+              }
+              return v
+            }
+            let maskVideoTensor = maskVideo.map { mv -> DynamicGraph.Tensor<FloatType> in
+              var m = mv
+              if m.shape[1] != startHeight || m.shape[2] != startWidth {
+                m = Upsample(
+                  .bilinear, widthScale: Float(startWidth) / Float(m.shape[2]),
+                  heightScale: Float(startHeight) / Float(m.shape[1]))(m)
+              }
+              return m
+            }
+            // Pixel buffers fed to the VAE. Default (both video inputs nil) preserves the
+            // prior `inactivePixels = frames`, `reactivePixels = zeros(frames)` shape.
+            var inactivePixels = frames
+            var reactivePixels = frames
+            if controlVideoTensor != nil || maskVideoTensor != nil {
+              let cv = controlVideoTensor ?? frames
+              let frameCount = frames.shape[0]
+              let cvClamped: DynamicGraph.Tensor<FloatType>
+              if cv.shape[0] == frameCount {
+                cvClamped = cv
+              } else {
+                let take = min(cv.shape[0], frameCount)
+                var buf = graph.variable(
+                  .GPU(0), .NHWC(frameCount, startHeight, startWidth, 3), of: FloatType.self)
+                buf.full(0)
+                buf[0..<take, 0..<startHeight, 0..<startWidth, 0..<3] =
+                  cv[0..<take, 0..<startHeight, 0..<startWidth, 0..<3]
+                cvClamped = buf
+              }
+              // Preserve the image-conditioned prefix regardless of the control video, so
+              // an I2V start frame is not overwritten by the caller's control content.
+              if firstFrames > 0 {
+                var buf = graph.variable(
+                  .GPU(0), .NHWC(frameCount, startHeight, startWidth, 3), of: FloatType.self)
+                buf[0..<frameCount, 0..<startHeight, 0..<startWidth, 0..<3] = cvClamped
+                buf[0..<firstFrames, 0..<startHeight, 0..<startWidth, 0..<3] =
+                  frames[0..<firstFrames, 0..<startHeight, 0..<startWidth, 0..<3]
+                inactivePixels = buf
+              } else {
+                inactivePixels = cvClamped
+              }
+              if let mv = maskVideoTensor {
+                let mvClamped: DynamicGraph.Tensor<FloatType>
+                if mv.shape[0] == frameCount {
+                  mvClamped = mv
+                } else {
+                  let take = min(mv.shape[0], frameCount)
+                  var buf = graph.variable(
+                    .GPU(0), .NHWC(frameCount, startHeight, startWidth, 1), of: FloatType.self)
+                  buf.full(0)
+                  buf[0..<take, 0..<startHeight, 0..<startWidth, 0..<1] =
+                    mv[0..<take, 0..<startHeight, 0..<startWidth, 0..<1]
+                  mvClamped = buf
+                }
+                // Broadcast the 1-channel mask to 3 channels for elementwise multiply.
+                var mv3 = graph.variable(
+                  .GPU(0), .NHWC(frameCount, startHeight, startWidth, 3), of: FloatType.self)
+                mv3[0..<frameCount, 0..<startHeight, 0..<startWidth, 0..<1] = mvClamped
+                mv3[0..<frameCount, 0..<startHeight, 0..<startWidth, 1..<2] = mvClamped
+                mv3[0..<frameCount, 0..<startHeight, 0..<startWidth, 2..<3] = mvClamped
+                let ones = graph.variable(
+                  like: mv3)
+                ones.full(1)
+                let bg = ones - mv3
+                // Zero the leading image-conditioned prefix in the mask so the prefix is
+                // treated as visible (background lane) rather than reactive subject.
+                if firstFrames > 0 {
+                  var mv3z = mv3
+                  var mv3buf = graph.variable(
+                    like: mv3)
+                  mv3buf[0..<frameCount, 0..<startHeight, 0..<startWidth, 0..<3] = mv3z
+                  var zeroPrefix = graph.variable(
+                    .GPU(0), .NHWC(firstFrames, startHeight, startWidth, 3), of: FloatType.self)
+                  zeroPrefix.full(0)
+                  mv3buf[0..<firstFrames, 0..<startHeight, 0..<startWidth, 0..<3] = zeroPrefix
+                  mv3 = mv3buf
+                }
+                inactivePixels = inactivePixels .* bg
+                reactivePixels = inactivePixels .* mv3  // subject lane
+                // Re-derive reactive from the un-multiplied control pixels so the subject
+                // signal is not double-attenuated by the bg mask above.
+                reactivePixels = cvClamped .* mv3
+              }
+            }
             var inactive: DynamicGraph.Tensor<FloatType>
             (inactive, encoder) = firstStage.encode(
-              frames, encoder: encoder, cancellation: cancellation)
+              inactivePixels, encoder: encoder, cancellation: cancellation)
             guard !isCancelled.load(ordering: .acquiring) else {
               return [[]]
             }
@@ -567,10 +668,21 @@ extension ControlModel {
                 0..<(batchSize - refs.count), 0..<(startHeight / 8), 0..<(startWidth / 8), 0..<16
               ].copied())
             var reactive = inactive
-            if image != nil {
-              frames.full(0)
+            if image != nil || controlVideoTensor != nil || maskVideoTensor != nil {
+              // Prior path when only `image` was set: encode a zeroed `frames` buffer for
+              // reactive. New path when control/mask video is set: encode `reactivePixels`
+              // (either zeros when only controlVideo was given, or controlVideo .* mask).
+              let reactiveIn: DynamicGraph.Tensor<FloatType>
+              if maskVideoTensor == nil && controlVideoTensor == nil {
+                var zeroed = graph.variable(
+                  .GPU(0), .NHWC(frames.shape[0], startHeight, startWidth, 3), of: FloatType.self)
+                zeroed.full(0)
+                reactiveIn = zeroed
+              } else {
+                reactiveIn = reactivePixels
+              }
               (reactive, _) = firstStage.encode(
-                frames, encoder: encoder, cancellation: cancellation)
+                reactiveIn, encoder: encoder, cancellation: cancellation)
               reactive = firstStage.scale(
                 reactive[
                   0..<(batchSize - refs.count), 0..<(startHeight / 8), 0..<(startWidth / 8), 0..<16
