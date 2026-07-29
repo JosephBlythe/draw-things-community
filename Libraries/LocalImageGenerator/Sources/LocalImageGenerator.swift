@@ -2490,6 +2490,8 @@ extension LocalImageGenerator {
     mask: Tensor<FloatType>?,
     controls: [Control], version: ModelVersion, tiledDiffusion: TiledConfiguration,
     usesFlashAttention: Bool, externalOnDemand: Bool, steps: Int, firstStage: FirstStage<FloatType>,
+    controlVideo: DynamicGraph.Tensor<FloatType>? = nil,
+    maskVideo: DynamicGraph.Tensor<FloatType>? = nil,
     cancellation: (@escaping () -> Void) -> Void
   ) -> [(model: ControlModel<FloatType>, hints: [([DynamicGraph.Tensor<FloatType>], Float)])] {
     return controls.enumerated().compactMap {
@@ -2823,7 +2825,9 @@ extension LocalImageGenerator {
                 let hints: [([DynamicGraph.Tensor<FloatType>], Float)] = controlModel.hint(
                   batchSize: batchSize, startHeight: startHeight, startWidth: startWidth,
                   image: image, graph: graph,
-                  inputs: [], cancellation: cancellation
+                  inputs: [],
+                  controlVideo: controlVideo, maskVideo: maskVideo,
+                  cancellation: cancellation
                 ).map { ($0, control.weight) }
                 return (model: controlModel, hints: hints)
               }
@@ -2834,7 +2838,9 @@ extension LocalImageGenerator {
               image: image, graph: graph,
               inputs: [
                 (hint: rgb, weight: 1)
-              ], cancellation: cancellation
+              ],
+              controlVideo: controlVideo, maskVideo: maskVideo,
+              cancellation: cancellation
             ).map { ($0, control.weight) }
             return (model: controlModel, hints: hints)
           }
@@ -2846,6 +2852,7 @@ extension LocalImageGenerator {
             controlModel.hint(
               batchSize: batchSize, startHeight: startHeight, startWidth: startWidth,
               image: image, graph: graph, inputs: rgbs.map { (hint: $0.0, weight: 1) },
+              controlVideo: controlVideo, maskVideo: maskVideo,
               cancellation: cancellation
             )
           ).map { ($0.1, isVACE ? control.weight : $0.0.1 * control.weight) }
