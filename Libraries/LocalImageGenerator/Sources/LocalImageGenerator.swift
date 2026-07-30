@@ -1167,6 +1167,7 @@ extension LocalImageGenerator {
         shuffles: shuffles, poses: poses,
         text: text, negativeText: negativeText, configuration: configuration,
         denoiserParameterization: denoiserParameterization, sampling: sampling,
+        controlVideo: controlVideo, maskVideo: maskVideo,
         cancellation: cancellation, feedback: feedback)
     }
     guard let mask = mask else {

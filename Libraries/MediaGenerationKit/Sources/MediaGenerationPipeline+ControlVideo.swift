@@ -91,7 +91,7 @@ extension MediaGenerationPipeline.Storage {
     logger: Logger,
     stateHandler: ((MediaGenerationPipeline.State, MediaGenerationPipeline.Preview?) -> Void)?
   ) async throws -> [MediaGenerationPipeline.Result] {
-    guard !conditioningFrames.isEmpty else {
+    guard !conditioningFrames.isEmpty || controlVideo != nil else {
       throw MediaGenerationKitError.generationFailed(
         "conditioningFrames requires at least one frame")
     }
@@ -269,25 +269,27 @@ extension MediaGenerationExecutionUtilities {
         }
         frameTensors.append(tensor)
       }
-      guard let first = frameTensors.first else {
-        completion(.failure(.generationFailed("conditioningFrames requires at least one frame")))
-        return
-      }
-      let shape = first.shape
-      var inputTensor: Tensor<FloatType>
-      if frameTensors.count == 1 {
-        inputTensor = first
-      } else {
-        inputTensor = Tensor<FloatType>(
-          .CPU, .NHWC(frameTensors.count, shape[1], shape[2], shape[3]))
-        let frameBytes = shape[1] * shape[2] * shape[3] * MemoryLayout<FloatType>.size
-        inputTensor.withUnsafeMutableBytes { dst in
-          for (i, frame) in frameTensors.enumerated() {
-            frame.withUnsafeBytes { src in
-              memcpy(
-                dst.baseAddress!.advanced(by: i * frameBytes), src.baseAddress!, frameBytes)
+      // Zero conditioning frames = no primary image: the generator receives image nil
+      // (text-only dispatch) and conditioning comes entirely from the control/mask video
+      // and any reference inputs.
+      var inputTensor: Tensor<FloatType>?
+      if let first = frameTensors.first {
+        let shape = first.shape
+        if frameTensors.count == 1 {
+          inputTensor = first
+        } else {
+          var packed = Tensor<FloatType>(
+            .CPU, .NHWC(frameTensors.count, shape[1], shape[2], shape[3]))
+          let frameBytes = shape[1] * shape[2] * shape[3] * MemoryLayout<FloatType>.size
+          packed.withUnsafeMutableBytes { dst in
+            for (i, frame) in frameTensors.enumerated() {
+              frame.withUnsafeBytes { src in
+                memcpy(
+                  dst.baseAddress!.advanced(by: i * frameBytes), src.baseAddress!, frameBytes)
+              }
             }
           }
+          inputTensor = packed
         }
       }
 
