@@ -2896,7 +2896,11 @@ extension LocalImageGenerator {
             rgbs,
             controlModel.hint(
               batchSize: batchSize, startHeight: startHeight, startWidth: startWidth,
-              image: image, graph: graph, inputs: rgbs.map { (hint: $0.0, weight: 1) },
+              // VACE consumes per-image weights inside the hint construction (reference
+              // latent scaling); other shuffle consumers keep the literal 1 they always
+              // received, with per-image weight applied to the returned tuple below.
+              image: image, graph: graph,
+              inputs: rgbs.map { (hint: $0.0, weight: isVACE ? $0.1 : 1) },
               controlVideo: controlVideo, maskVideo: maskVideo,
               cancellation: cancellation
             )

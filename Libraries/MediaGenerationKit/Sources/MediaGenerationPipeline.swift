@@ -516,10 +516,14 @@ public struct MediaGenerationPipeline: Sendable {
   /// Wraps an image input as a moodboard/reference image.
   public struct MoodboardInput: MediaGenerationInput {
     public let source: any MediaGenerationImageInput
+    /// Relative strength of this reference among the generation hints. 1.0 preserves the
+    /// existing behavior.
+    public let weight: Float
 
     /// Creates a moodboard input from an image input.
-    public init(_ source: any MediaGenerationImageInput) {
+    public init(_ source: any MediaGenerationImageInput, weight: Float = 1.0) {
       self.source = source
+      self.weight = weight
     }
 
     public var role: InputRole {
@@ -962,7 +966,7 @@ public struct MediaGenerationPipeline: Sendable {
         moodboardImages.append(
           MediaGenerationExecutionHintImage(
             data: try encodedImageData(from: input),
-            weight: 1.0
+            weight: (input as? MoodboardInput)?.weight ?? 1.0
           ))
       case .depth:
         depthImages.append(

@@ -537,8 +537,12 @@ extension ControlModel {
               let result = firstStage.encode($0.hint, encoder: encoder, cancellation: cancellation)
               let shape = result.0.shape
               encoder = result.1
-              return firstStage.scale(
+              let scaled = firstStage.scale(
                 result.0[0..<shape[0], 0..<shape[1], 0..<shape[2], 0..<16].copied())
+              // Per-reference strength: scale the reference latent's contribution to the
+              // VACE context. Weight 1 skips the multiply and keeps the prior byte-exact
+              // output.
+              return $0.weight == 1 ? scaled : $0.weight * scaled
             }
             guard !isCancelled.load(ordering: .acquiring) else {
               return [[]]
