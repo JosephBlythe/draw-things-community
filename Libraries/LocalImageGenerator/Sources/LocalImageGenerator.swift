@@ -3781,6 +3781,8 @@ extension LocalImageGenerator {
     denoiserParameterization: Denoiser.Parameterization, sampling: Sampling,
     colorCalibrationReference: Tensor<FloatType>? = nil,
     colorCalibrationMask: Tensor<UInt8>? = nil,
+    controlVideo: Tensor<FloatType>? = nil,
+    maskVideo: Tensor<FloatType>? = nil,
     cancellation: (@escaping () -> Void) -> Void,
     feedback:
       @escaping (ImageGeneratorSignpost, Set<ImageGeneratorSignpost>, Tensor<FloatType>?)
@@ -4560,6 +4562,8 @@ extension LocalImageGenerator {
         shuffles: shuffles, pose: poses.first?.0, mask: nil, controls: configuration.controls,
         version: modelVersion, tiledDiffusion: tiledDiffusion, usesFlashAttention: isMFAEnabled,
         externalOnDemand: controlExternalOnDemand, steps: sampling.steps, firstStage: firstStage,
+        controlVideo: controlVideo.map { graph.variable($0.toGPU(0)) },
+        maskVideo: maskVideo.map { graph.variable($0.toGPU(0)) },
         cancellation: cancellation)
       guard feedback(.controlsGenerated, signposts, nil) else { return (nil, nil, 1) }
 
@@ -4908,7 +4912,10 @@ extension LocalImageGenerator {
         version: modelVersion,
         tiledDiffusion: tiledDiffusion, usesFlashAttention: isMFAEnabled,
         externalOnDemand: secondPassControlExternalOnDemand, steps: sampling.steps,
-        firstStage: firstStage, cancellation: cancellation)
+        firstStage: firstStage,
+        controlVideo: controlVideo.map { graph.variable($0.toGPU(0)) },
+        maskVideo: maskVideo.map { graph.variable($0.toGPU(0)) },
+        cancellation: cancellation)
       guard feedback(.controlsGenerated, signposts, nil) else { return (nil, nil, 1) }
 
       let secondPassModelVersion: ModelVersion
@@ -5449,6 +5456,7 @@ extension LocalImageGenerator {
         denoiserParameterization: denoiserParameterization, sampling: sampling,
         colorCalibrationReference: colorCalibrationReference,
         colorCalibrationMask: colorCalibrationMask,
+        controlVideo: controlVideo, maskVideo: maskVideo,
         cancellation: cancellation, feedback: feedback)
     }
     let batchSize =
