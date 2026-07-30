@@ -1028,6 +1028,49 @@ extension LocalImageGenerator {
       @escaping (ImageGeneratorSignpost, Set<ImageGeneratorSignpost>, Tensor<FloatType>?) ->
       Bool
   ) -> ([Tensor<FloatType>]?, [Tensor<Float>]?, Int) {
+    return _generateDispatch(
+      trace: trace, image: image, scaleFactor: scaleFactor, mask: mask, hints: hints,
+      text: text, negativeText: negativeText, configuration: configuration,
+      fileMapping: fileMapping, keywords: keywords,
+      controlVideo: nil, maskVideo: nil,
+      cancellation: cancellation, feedback: feedback)
+  }
+
+  // Overload carrying optional per-frame control/mask video into the wan21 vace
+  // conditioning construction. Local backend only; nil/nil is equivalent to calling
+  // the protocol-conforming generate above.
+  public func generate(
+    trace: ImageGeneratorTrace,
+    image: Tensor<FloatType>?, scaleFactor: Int, mask: Tensor<UInt8>?,
+    hints: [(ControlHintType, [(AnyTensor, Float)])],
+    text: String, negativeText: String, configuration: GenerationConfiguration,
+    fileMapping: [String: String], keywords: [String],
+    controlVideo: Tensor<FloatType>?, maskVideo: Tensor<FloatType>?,
+    cancellation: (@escaping () -> Void) -> Void,
+    feedback:
+      @escaping (ImageGeneratorSignpost, Set<ImageGeneratorSignpost>, Tensor<FloatType>?) ->
+      Bool
+  ) -> ([Tensor<FloatType>]?, [Tensor<Float>]?, Int) {
+    return _generateDispatch(
+      trace: trace, image: image, scaleFactor: scaleFactor, mask: mask, hints: hints,
+      text: text, negativeText: negativeText, configuration: configuration,
+      fileMapping: fileMapping, keywords: keywords,
+      controlVideo: controlVideo, maskVideo: maskVideo,
+      cancellation: cancellation, feedback: feedback)
+  }
+
+  private func _generateDispatch(
+    trace: ImageGeneratorTrace,
+    image: Tensor<FloatType>?, scaleFactor: Int, mask: Tensor<UInt8>?,
+    hints: [(ControlHintType, [(AnyTensor, Float)])],
+    text: String, negativeText: String, configuration: GenerationConfiguration,
+    fileMapping: [String: String], keywords: [String],
+    controlVideo: Tensor<FloatType>?, maskVideo: Tensor<FloatType>?,
+    cancellation: (@escaping () -> Void) -> Void,
+    feedback:
+      @escaping (ImageGeneratorSignpost, Set<ImageGeneratorSignpost>, Tensor<FloatType>?) ->
+      Bool
+  ) -> ([Tensor<FloatType>]?, [Tensor<Float>]?, Int) {
 
     let depth =
       (hints.first {
@@ -1132,6 +1175,7 @@ extension LocalImageGenerator {
         shuffles: shuffles, poses: poses, text: text,
         negativeText: negativeText, configuration: configuration,
         denoiserParameterization: denoiserParameterization, sampling: sampling,
+        controlVideo: controlVideo, maskVideo: maskVideo,
         cancellation: cancellation, feedback: feedback)
     }
     return generateImageWithMask(
@@ -5101,6 +5145,8 @@ extension LocalImageGenerator {
     negativeText: String, configuration: GenerationConfiguration,
     denoiserParameterization: Denoiser.Parameterization, sampling: Sampling,
     colorCalibrationMask: Tensor<UInt8>? = nil,
+    controlVideo: Tensor<FloatType>? = nil,
+    maskVideo: Tensor<FloatType>? = nil,
     cancellation: (@escaping () -> Void) -> Void,
     feedback:
       @escaping (ImageGeneratorSignpost, Set<ImageGeneratorSignpost>, Tensor<FloatType>?) ->
@@ -5762,6 +5808,8 @@ extension LocalImageGenerator {
         mask: nil, controls: configuration.controls, version: modelVersion,
         tiledDiffusion: tiledDiffusion, usesFlashAttention: isMFAEnabled,
         externalOnDemand: controlExternalOnDemand, steps: sampling.steps, firstStage: firstStage,
+        controlVideo: controlVideo.map { graph.variable($0.toGPU(0)) },
+        maskVideo: maskVideo.map { graph.variable($0.toGPU(0)) },
         cancellation: cancellation)
       guard feedback(.controlsGenerated, signposts, nil) else { return (nil, nil, 1) }
       if let image = maskedImage {
