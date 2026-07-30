@@ -602,9 +602,13 @@ extension ControlModel {
                   cv[0..<take, 0..<startHeight, 0..<startWidth, 0..<3]
                 cvClamped = buf
               }
-              // Preserve the image-conditioned prefix regardless of the control video, so
-              // an I2V start frame is not overwritten by the caller's control content.
-              if firstFrames > 0 {
+              // Caller mask supplied = the caller owns src_mask semantics verbatim (VACE
+              // UserGuide: white = generate, black = retain, including frame 0). The
+              // image-conditioned-prefix preservation below applies only to the cv-only
+              // case; with a caller mask, stomping the image into frame 0 of the control
+              // lane both corrupts the condition video and double-anchors the I2V start
+              // frame (which is already carried by the wan inpainting lane).
+              if maskVideoTensor == nil, firstFrames > 0 {
                 var buf = graph.variable(
                   .GPU(0), .NHWC(frameCount, startHeight, startWidth, 3), of: FloatType.self)
                 buf[0..<frameCount, 0..<startHeight, 0..<startWidth, 0..<3] = cvClamped
@@ -637,22 +641,8 @@ extension ControlModel {
                   like: mv3)
                 ones.full(1)
                 let bg = ones - mv3
-                // Zero the leading image-conditioned prefix in the mask so the prefix is
-                // treated as visible (background lane) rather than reactive subject.
-                if firstFrames > 0 {
-                  var mv3z = mv3
-                  var mv3buf = graph.variable(
-                    like: mv3)
-                  mv3buf[0..<frameCount, 0..<startHeight, 0..<startWidth, 0..<3] = mv3z
-                  var zeroPrefix = graph.variable(
-                    .GPU(0), .NHWC(firstFrames, startHeight, startWidth, 3), of: FloatType.self)
-                  zeroPrefix.full(0)
-                  mv3buf[0..<firstFrames, 0..<startHeight, 0..<startWidth, 0..<3] = zeroPrefix
-                  mv3 = mv3buf
-                }
                 inactivePixels = inactivePixels .* bg
-                reactivePixels = inactivePixels .* mv3  // subject lane
-                // Re-derive reactive from the un-multiplied control pixels so the subject
+                // Reactive derives from the un-multiplied control pixels so the subject
                 // signal is not double-attenuated by the bg mask above.
                 reactivePixels = cvClamped .* mv3
               }
@@ -706,9 +696,17 @@ extension ControlModel {
             vaceLatents[
               refs.count..<batchSize, 0..<(startHeight / 8), 0..<(startWidth / 8), 16..<32] =
               reactive
-            // Inactive area set mask to 0. The rest are 1s.
+            // Inactive area set mask to 0. The rest are 1s. With a caller mask the slab
+            // follows the caller (all-white mask = generate every frame, including the
+            // first latent block; the firstFrames retention rule applies only when the
+            // caller supplied no mask). Note: the slab is filled uniformly per latent
+            // frame; spatially-varying caller masks are approximated by their per-frame
+            // coverage — exact for the binary uniform masks in use.
+            let retainedBlocks =
+              maskVideoTensor == nil
+              ? (firstFrames > 0 ? (firstFrames - 1) / 4 + 1 : 0) : 0
             vaceLatents[
-              (refs.count + (firstFrames > 0 ? (firstFrames - 1) / 4 + 1 : 0))..<batchSize,
+              (refs.count + retainedBlocks)..<batchSize,
               0..<(startHeight / 8), 0..<(startWidth / 8), 32..<96
             ].full(1)
             return [[vaceLatents]]
