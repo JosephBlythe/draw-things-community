@@ -498,6 +498,12 @@ extension ControlModel {
     graph: DynamicGraph, inputs: [(hint: DynamicGraph.Tensor<FloatType>, weight: Float)],
     controlVideo: DynamicGraph.Tensor<FloatType>? = nil,
     maskVideo: DynamicGraph.Tensor<FloatType>? = nil,
+    // Number of leading latent blocks the caller's mask marks as retained (black). The
+    // mask slab below is written per latent frame, so the caller's per-frame intent has to
+    // arrive as a block count; the mask tensor itself is on device by this point and is
+    // consumed only by elementwise pixel-lane multiplies. Default 0 reproduces the prior
+    // behaviour exactly for every existing caller.
+    maskRetainedBlocks: Int = 0,
     cancellation: (@escaping () -> Void) -> Void
   )
     -> [[DynamicGraph.Tensor<FloatType>]]
@@ -607,17 +613,23 @@ extension ControlModel {
                 cvClamped = buf
               }
               // Caller mask supplied = the caller owns src_mask semantics verbatim (VACE
-              // UserGuide: white = generate, black = retain, including frame 0). The
-              // image-conditioned-prefix preservation below applies only to the cv-only
-              // case; with a caller mask, stomping the image into frame 0 of the control
-              // lane both corrupts the condition video and double-anchors the I2V start
-              // frame (which is already carried by the wan inpainting lane).
-              if maskVideoTensor == nil, firstFrames > 0 {
+              // UserGuide: white = generate, black = retain, including frame 0). A caller
+              // that marks leading frames retained is asking for those frames to hold the
+              // conditioning image, so the same prefix preservation applies; without that
+              // the retained slab would pin the control frame instead of the image, which
+              // is never what a retain mask means. A caller mask that retains nothing keeps
+              // the control lane untouched, as before.
+              let callerRetainedPixelFrames =
+                maskRetainedBlocks > 0 ? (maskRetainedBlocks - 1) * 4 + 1 : 0
+              let preservedPrefix =
+                maskVideoTensor == nil
+                ? firstFrames : min(callerRetainedPixelFrames, firstFrames)
+              if preservedPrefix > 0 {
                 var buf = graph.variable(
                   .GPU(0), .NHWC(frameCount, startHeight, startWidth, 3), of: FloatType.self)
                 buf[0..<frameCount, 0..<startHeight, 0..<startWidth, 0..<3] = cvClamped
-                buf[0..<firstFrames, 0..<startHeight, 0..<startWidth, 0..<3] =
-                  frames[0..<firstFrames, 0..<startHeight, 0..<startWidth, 0..<3]
+                buf[0..<preservedPrefix, 0..<startHeight, 0..<startWidth, 0..<3] =
+                  frames[0..<preservedPrefix, 0..<startHeight, 0..<startWidth, 0..<3]
                 inactivePixels = buf
               } else {
                 inactivePixels = cvClamped
@@ -701,14 +713,18 @@ extension ControlModel {
               refs.count..<batchSize, 0..<(startHeight / 8), 0..<(startWidth / 8), 16..<32] =
               reactive
             // Inactive area set mask to 0. The rest are 1s. With a caller mask the slab
-            // follows the caller (all-white mask = generate every frame, including the
-            // first latent block; the firstFrames retention rule applies only when the
-            // caller supplied no mask). Note: the slab is filled uniformly per latent
-            // frame; spatially-varying caller masks are approximated by their per-frame
-            // coverage — exact for the binary uniform masks in use.
+            // follows the caller: leading latent blocks the caller marked retained (black)
+            // keep slab 0, the rest generate. An all-white mask yields a retained count of
+            // 0 and so reproduces the previous unconditional fill exactly. The firstFrames
+            // retention rule still applies only when the caller supplied no mask, since in
+            // that case the caller expressed no intent to override. Note: the slab is
+            // filled uniformly per latent frame; spatially-varying caller masks are
+            // approximated by their per-frame coverage — exact for the binary uniform masks
+            // in use.
             let retainedBlocks =
               maskVideoTensor == nil
-              ? (firstFrames > 0 ? (firstFrames - 1) / 4 + 1 : 0) : 0
+              ? (firstFrames > 0 ? (firstFrames - 1) / 4 + 1 : 0)
+              : min(max(maskRetainedBlocks, 0), batchSize - refs.count)
             vaceLatents[
               (refs.count + retainedBlocks)..<batchSize,
               0..<(startHeight / 8), 0..<(startWidth / 8), 32..<96

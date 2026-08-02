@@ -2549,6 +2549,45 @@ extension LocalImageGenerator {
     }
   }
 
+  // Counts the leading latent blocks a caller's mask video marks as retained. VACE src_mask
+  // semantics are white = generate, black = retain; the wan latent packing is one pixel frame
+  // in the first block and four in each block after it, so a retained prefix has to be reported
+  // in blocks rather than frames. Only a leading run is recognised: an interior retained block
+  // would pin a frame the sampler has already been told to generate around, and no caller has
+  // asked for that. Sampling is sparse because the masks in use are uniform per frame; a mask
+  // that is partly black over a frame counts as generate, matching the conservative reading
+  // that anything not wholly retained must be produced.
+  private func retainedBlocks(inMaskVideo maskVideo: Tensor<FloatType>?) -> Int {
+    guard let maskVideo = maskVideo else { return 0 }
+    let shape = maskVideo.shape
+    guard shape.count == 4, shape[0] > 0 else { return 0 }
+    let (frameCount, height, width) = (shape[0], shape[1], shape[2])
+    let yStride = max(height / 16, 1)
+    let xStride = max(width / 16, 1)
+    func frameIsRetained(_ f: Int) -> Bool {
+      var y = 0
+      while y < height {
+        var x = 0
+        while x < width {
+          if Float(maskVideo[f, y, x, 0]) >= 0.5 { return false }
+          x += xStride
+        }
+        y += yStride
+      }
+      return true
+    }
+    var blocks = 0
+    var frame = 0
+    while frame < frameCount {
+      let span = frame == 0 ? 1 : 4
+      guard frame + span <= frameCount else { break }
+      for f in frame..<(frame + span) where !frameIsRetained(f) { return blocks }
+      blocks += 1
+      frame += span
+    }
+    return blocks
+  }
+
   private func generateInjectedControls(
     graph: DynamicGraph, batchSize: Int, startHeight: Int, startWidth: Int,
     image: DynamicGraph.Tensor<FloatType>?,
@@ -2559,6 +2598,7 @@ extension LocalImageGenerator {
     usesFlashAttention: Bool, externalOnDemand: Bool, steps: Int, firstStage: FirstStage<FloatType>,
     controlVideo: DynamicGraph.Tensor<FloatType>? = nil,
     maskVideo: DynamicGraph.Tensor<FloatType>? = nil,
+    maskRetainedBlocks: Int = 0,
     cancellation: (@escaping () -> Void) -> Void
   ) -> [(model: ControlModel<FloatType>, hints: [([DynamicGraph.Tensor<FloatType>], Float)])] {
     return controls.enumerated().compactMap {
@@ -2894,6 +2934,7 @@ extension LocalImageGenerator {
                   image: image, graph: graph,
                   inputs: [],
                   controlVideo: controlVideo, maskVideo: maskVideo,
+                  maskRetainedBlocks: maskRetainedBlocks,
                   cancellation: cancellation
                 ).map { ($0, control.weight) }
                 return (model: controlModel, hints: hints)
@@ -2907,6 +2948,7 @@ extension LocalImageGenerator {
                 (hint: rgb, weight: 1)
               ],
               controlVideo: controlVideo, maskVideo: maskVideo,
+              maskRetainedBlocks: maskRetainedBlocks,
               cancellation: cancellation
             ).map { ($0, control.weight) }
             return (model: controlModel, hints: hints)
@@ -2924,6 +2966,7 @@ extension LocalImageGenerator {
               image: image, graph: graph,
               inputs: rgbs.map { (hint: $0.0, weight: isVACE ? $0.1 : 1) },
               controlVideo: controlVideo, maskVideo: maskVideo,
+              maskRetainedBlocks: maskRetainedBlocks,
               cancellation: cancellation
             )
           ).map { ($0.1, isVACE ? control.weight : $0.0.1 * control.weight) }
@@ -4591,6 +4634,7 @@ extension LocalImageGenerator {
         externalOnDemand: controlExternalOnDemand, steps: sampling.steps, firstStage: firstStage,
         controlVideo: controlVideo.map { graph.variable($0.toGPU(0)) },
         maskVideo: maskVideo.map { graph.variable($0.toGPU(0)) },
+        maskRetainedBlocks: retainedBlocks(inMaskVideo: maskVideo),
         cancellation: cancellation)
       guard feedback(.controlsGenerated, signposts, nil) else { return (nil, nil, 1) }
 
@@ -4942,6 +4986,7 @@ extension LocalImageGenerator {
         firstStage: firstStage,
         controlVideo: controlVideo.map { graph.variable($0.toGPU(0)) },
         maskVideo: maskVideo.map { graph.variable($0.toGPU(0)) },
+        maskRetainedBlocks: retainedBlocks(inMaskVideo: maskVideo),
         cancellation: cancellation)
       guard feedback(.controlsGenerated, signposts, nil) else { return (nil, nil, 1) }
 
@@ -5845,6 +5890,7 @@ extension LocalImageGenerator {
         externalOnDemand: controlExternalOnDemand, steps: sampling.steps, firstStage: firstStage,
         controlVideo: controlVideo.map { graph.variable($0.toGPU(0)) },
         maskVideo: maskVideo.map { graph.variable($0.toGPU(0)) },
+        maskRetainedBlocks: retainedBlocks(inMaskVideo: maskVideo),
         cancellation: cancellation)
       guard feedback(.controlsGenerated, signposts, nil) else { return (nil, nil, 1) }
       if let image = maskedImage {
