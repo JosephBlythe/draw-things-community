@@ -19,6 +19,9 @@ let package = Package(
     // dependencies of _MediaGenerationKit, so this adds no compilation.
     .library(name: "_ImageGenerator", targets: ["ImageGenerator"]),
     .library(name: "_LocalImageGenerator", targets: ["LocalImageGenerator"]),
+    // Additive export only: LoRAImporter (safetensors/PyTorch -> _lora_f16.ckpt) is
+    // already the app's own import path; only the product declaration was missing.
+    .library(name: "_ModelOp", targets: ["ModelOp"]),
   ],
   dependencies: [
     .package(
