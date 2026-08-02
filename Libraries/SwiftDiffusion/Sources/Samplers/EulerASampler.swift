@@ -39,6 +39,7 @@ where UNet.FloatType == FloatType {
   public let isBF16: Bool
   private let discretization: Discretization
   private let weightsCache: WeightsCache
+  private let isAncestral: Bool
   public init(
     filePath: String, modifier: SamplerModifier, version: ModelVersion, qkNorm: Bool,
     dualAttentionLayers: [Int], distilledGuidanceLayers: Int, activationQkScaling: [Int: Int],
@@ -53,7 +54,7 @@ where UNet.FloatType == FloatType {
     conditioning: Denoiser.Conditioning, tiledDiffusion: TiledConfiguration,
     teaCache: TeaCacheConfiguration, causalInference: (Int, pad: Int),
     cfgZeroStar: CfgZeroStarConfiguration, isBF16: Bool, discretization: Discretization,
-    weightsCache: WeightsCache
+    weightsCache: WeightsCache, isAncestral: Bool = true
   ) {
     self.filePath = filePath
     self.modifier = modifier
@@ -88,6 +89,7 @@ where UNet.FloatType == FloatType {
     self.discretization = discretization
 
     self.weightsCache = weightsCache
+    self.isAncestral = isAncestral
   }
 }
 
@@ -621,11 +623,14 @@ extension EulerASampler: Sampler {
             alpha: alpha, modifier: modifier, step: i, isBatchEnabled: isBatchEnabled,
             cfgZeroStar: cfgZeroStar)
         }
-        let sigmaUp = min(
-          sigmas[i + 1],
-          1.0
-            * ((sigmas[i + 1] * sigmas[i + 1]) * (sigma * sigma - sigmas[i + 1] * sigmas[i + 1])
-            / (sigma * sigma)).squareRoot())
+        let sigmaUp =
+          isAncestral
+          ? min(
+            sigmas[i + 1],
+            1.0
+              * ((sigmas[i + 1] * sigmas[i + 1]) * (sigma * sigma - sigmas[i + 1] * sigmas[i + 1])
+              / (sigma * sigma)).squareRoot())
+          : 0
         let sigmaDown = (sigmas[i + 1] * sigmas[i + 1] - sigmaUp * sigmaUp).squareRoot()
         let dt = sigmaDown - sigma  // Notice this is already a negative.
         var denoised: DynamicGraph.Tensor<FloatType>

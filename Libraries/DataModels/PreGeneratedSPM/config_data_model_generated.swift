@@ -25,6 +25,7 @@ public enum SamplerType: Int8, DflatFriendlyValue, CaseIterable {
   case uniPCTrailing = 17
   case uniPCAYS = 18
   case tCDTrailing = 19
+  case eulerTrailing = 20
   public static func < (lhs: SamplerType, rhs: SamplerType) -> Bool {
     return lhs.rawValue < rhs.rawValue
   }

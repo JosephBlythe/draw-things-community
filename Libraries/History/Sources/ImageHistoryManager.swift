@@ -40,6 +40,8 @@ extension SamplerType {
       self = .tCDTrailing
     case .eulerATrailing:
       self = .eulerATrailing
+    case .eulerTrailing:
+      self = .eulerTrailing
     case .dPMPPSDETrailing:
       self = .dPMPPSDETrailing
     case .DPMPP2MAYS:
@@ -87,6 +89,8 @@ extension DataModels.SamplerType {
       self = .tCDTrailing
     case .eulerATrailing:
       self = .eulerATrailing
+    case .eulerTrailing:
+      self = .eulerTrailing
     case .dPMPPSDETrailing:
       self = .dPMPPSDETrailing
     case .DPMPP2MAYS:

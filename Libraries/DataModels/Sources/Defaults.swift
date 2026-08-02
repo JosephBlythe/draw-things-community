@@ -69,6 +69,8 @@ extension SamplerType: CustomStringConvertible {
       return "UniPC Trailing"
     case .uniPCAYS:
       return "UniPC AYS"
+    case .eulerTrailing:
+      return "Euler Trailing"
     }
   }
 
@@ -98,7 +100,11 @@ extension SamplerType: CustomStringConvertible {
       if sampler.contains("substep") {
         self = SamplerType.eulerASubstep
       } else if sampler.contains("trailing") {
-        self = SamplerType.eulerATrailing
+        if sampler.contains("euler a") || sampler.contains("euler_a") {
+          self = SamplerType.eulerATrailing
+        } else {
+          self = SamplerType.eulerTrailing
+        }
       } else if sampler.contains("ays") {
         self = SamplerType.eulerAAYS
       } else {

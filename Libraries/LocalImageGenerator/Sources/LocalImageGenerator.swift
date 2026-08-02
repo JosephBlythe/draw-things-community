@@ -200,7 +200,7 @@ extension LocalImageGenerator {
           cfgZeroStar: cfgZeroStar, isBF16: isBF16,
           discretization: Denoiser.CosineDiscretization(parameterization, objective: objective),
           weightsCache: weightsCache)
-      case .eulerA, .eulerASubstep, .eulerATrailing, .eulerAAYS:
+      case .eulerA, .eulerASubstep, .eulerATrailing, .eulerAAYS, .eulerTrailing:
         return EulerASampler<FloatType, UNetWrapper<FloatType>, Denoiser.CosineDiscretization>(
           filePath: filePath, modifier: modifier, version: version, qkNorm: qkNorm,
           dualAttentionLayers: dualAttentionLayers,
@@ -519,6 +519,28 @@ extension LocalImageGenerator {
         discretization: Denoiser.LinearDiscretization(
           parameterization, objective: objective, timestepSpacing: .trailing),
         weightsCache: weightsCache)
+    case .eulerTrailing:
+      return EulerASampler<FloatType, UNetWrapper<FloatType>, Denoiser.LinearDiscretization>(
+        filePath: filePath, modifier: modifier, version: version, qkNorm: qkNorm,
+        dualAttentionLayers: dualAttentionLayers, distilledGuidanceLayers: distilledGuidanceLayers,
+        activationQkScaling: activationQkScaling,
+        activationProjScaling: activationProjScaling,
+        activationFfnProjUpScaling: activationFfnProjUpScaling,
+        activationFfnScaling: activationFfnScaling,
+        usesFlashAttention: usesFlashAttention,
+        upcastAttention: upcastAttention, externalOnDemand: externalOnDemand,
+        injectControls: injectControls, injectT2IAdapters: injectT2IAdapters,
+        injectAttentionKV: injectAttentionKV,
+        injectIPAdapterLengths: injectIPAdapterLengths, lora: lora,
+        classifierFreeGuidance: isCfgEnabled, isGuidanceEmbedEnabled: isGuidanceEmbedEnabled,
+        isQuantizedModel: isQuantizedModel,
+        canRunLoRASeparately: canRunLoRASeparately, deviceProperties: deviceProperties,
+        conditioning: conditioning,
+        tiledDiffusion: tiledDiffusion, teaCache: teaCache, causalInference: causalInference,
+        cfgZeroStar: cfgZeroStar, isBF16: isBF16,
+        discretization: Denoiser.LinearDiscretization(
+          parameterization, objective: objective, timestepSpacing: .trailing),
+        weightsCache: weightsCache, isAncestral: false)
     case .eulerAAYS:
       if samplingTimesteps.isEmpty && samplingSigmas.isEmpty {
         return EulerASampler<

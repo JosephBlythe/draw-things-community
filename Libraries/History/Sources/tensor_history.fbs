@@ -19,6 +19,7 @@ enum SamplerType: byte {
   UniPCTrailing,
   UniPCAYS,
   TCDTrailing,
+  EulerTrailing,
 }
 
 enum SeedMode: byte {

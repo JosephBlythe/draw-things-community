@@ -67,6 +67,8 @@ extension SamplerType: CommandLineAbbreviatable {
       return "UniPC Trailing"
     case .uniPCAYS:
       return "UniPC AYS"
+    case .eulerTrailing:
+      return "Euler Trailing"
     }
   }
 }
