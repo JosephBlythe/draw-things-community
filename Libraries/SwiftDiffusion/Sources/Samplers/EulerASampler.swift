@@ -189,6 +189,43 @@ extension EulerASampler: Sampler {
       let injectedControlsC: [[DynamicGraph.Tensor<FloatType>]]
       let alphasCumprod = discretization.alphasCumprod(steps: sampling.steps, shift: sampling.shift)
       let sigmas = alphasCumprod.map { discretization.sigma(from: $0) }
+      // The refiner swap below fires when a step's discretized timestep drops under refinerKickIn
+      // (a shift-warped noise-space threshold, not a linear fraction of `steps`), so which step
+      // index the swap lands on can only be known by walking the same per-step derivation the
+      // main loop uses. Each injected control's startStep/endStep are already step *indices*
+      // (computed upstream from guidanceStart/guidanceEnd); a control whose window covers only
+      // the pre-swap range or only the post-swap range should reach just the one fixed encoder
+      // call for that range, not both. Recomputed as a dry pass rather than reusing a later
+      // value because nothing upstream of the loop otherwise knows where the swap will land.
+      func timestepAtStep(_ i: Int) -> Float {
+        let sigma: Double
+        if i == startStep.integral && Float(startStep.integral) != startStep.fractional {
+          let lowTimestep = discretization.timestep(
+            for: alphasCumprod[max(0, min(Int(startStep.integral), alphasCumprod.count - 1))])
+          let highTimestep = discretization.timestep(
+            for: alphasCumprod[
+              max(0, min(Int(startStep.fractional.rounded(.up)), alphasCumprod.count - 1))])
+          let timestep =
+            lowTimestep
+            + Float(highTimestep - lowTimestep) * (startStep.fractional - Float(startStep.integral))
+          sigma = discretization.sigma(from: discretization.alphaCumprod(timestep: timestep, shift: 1))
+        } else {
+          sigma = sigmas[i]
+        }
+        return discretization.timestep(for: discretization.alphaCumprod(from: sigma))
+      }
+      let refinerKickInThreshold = refiner.map { (1 - $0.start) * discretization.timesteps } ?? -1
+      let refinerKickInStep =
+        (startStep.integral..<endStep.integral).first { timestepAtStep($0) < refinerKickInThreshold }
+        ?? endStep.integral
+      // Half-open interval overlap against [phaseStart, phaseEnd): endStep is exclusive by this
+      // codebase's own convention (see ControlModel's per-step `step < endStep` gate), so a
+      // control ending exactly at a phase boundary belongs to the phase before it, not both.
+      func controlsForPhase(
+        _ phaseStart: Int, _ phaseEnd: Int
+      ) -> [(model: ControlModel<FloatType>, hints: [([DynamicGraph.Tensor<FloatType>], Float)])] {
+        injectedControls.filter { $0.model.startStep < phaseEnd && phaseStart < $0.model.endStep }
+      }
       let timesteps = (startStep.integral..<endStep.integral).map {
         let alphaCumprod: Double
         if $0 == startStep.integral && Float(startStep.integral) != startStep.fractional {
@@ -231,7 +268,8 @@ extension EulerASampler: Sampler {
           startWidth: startWidth,
           tokenLengthUncond: tokenLengthUncond, tokenLengthCond: tokenLengthCond, lora: lora,
           tiledDiffusion: tiledDiffusion, teaCache: teaCache, isBF16: isBF16,
-          injectedControls: injectedControls, referenceImages: referenceImages)
+          injectedControls: controlsForPhase(startStep.integral, refinerKickInStep),
+          referenceImages: referenceImages)
         conditions = vector + encodings
         injectedControlsC = injectedControls.map {
           $0.model.encode(
@@ -447,7 +485,8 @@ extension EulerASampler: Sampler {
                 startHeight: startHeight,
                 startWidth: startWidth, tokenLengthUncond: tokenLengthUncond,
                 tokenLengthCond: tokenLengthCond, lora: lora, tiledDiffusion: tiledDiffusion,
-                teaCache: teaCache, isBF16: isBF16, injectedControls: injectedControls,
+                teaCache: teaCache, isBF16: isBF16,
+                injectedControls: controlsForPhase(refinerKickInStep, endStep.integral),
                 referenceImages: referenceImages
               ).0
             indexOffset = i
