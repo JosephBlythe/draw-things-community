@@ -43,6 +43,9 @@ extension MediaGenerationPipeline {
     conditioningFrames: [Input],
     controlVideo: [Input]?,
     maskVideo: [Input]?,
+    // ADR 0102 Amendment A "Arm B": refiner (low-noise expert) text guidance scale, distinct
+    // from configuration.guidanceScale (the base/high-noise value). nil = inherit, byte-exact.
+    refinerGuidanceScale: Float? = nil,
     inputs: [Input] = [],
     stateHandler: ((State, Preview?) -> Void)? = nil
   ) async throws -> [Result] {
@@ -57,6 +60,7 @@ extension MediaGenerationPipeline {
           conditioningFrames: conditioningFrames,
           controlVideo: controlVideo,
           maskVideo: maskVideo,
+          refinerGuidanceScale: refinerGuidanceScale,
           inputs: inputs,
           logger: logger,
           stateHandler: stateHandler
@@ -87,6 +91,7 @@ extension MediaGenerationPipeline.Storage {
     conditioningFrames: [MediaGenerationPipeline.Input],
     controlVideo: [MediaGenerationPipeline.Input]?,
     maskVideo: [MediaGenerationPipeline.Input]?,
+    refinerGuidanceScale: Float? = nil,
     inputs: [MediaGenerationPipeline.Input],
     logger: Logger,
     stateHandler: ((MediaGenerationPipeline.State, MediaGenerationPipeline.Preview?) -> Void)?
@@ -164,6 +169,7 @@ extension MediaGenerationPipeline.Storage {
               imageFrames: frames,
               controlVideoFrames: controlFrames,
               maskVideoFrames: maskFrames,
+              refinerGuidanceScale: refinerGuidanceScale,
               mask: executionInputs.mask,
               hints: executionInputs.hints,
               cancellationBridge: cancellationBridge,
@@ -195,6 +201,7 @@ extension MediaGenerationEnvironment.Storage {
     imageFrames: [Data],
     controlVideoFrames: [Data]?,
     maskVideoFrames: [Data]?,
+    refinerGuidanceScale: Float? = nil,
     mask: Data? = nil,
     hints: [MediaGenerationExecutionHint] = [],
     cancellationBridge: MediaGenerationCancellationBridge?,
@@ -215,6 +222,7 @@ extension MediaGenerationEnvironment.Storage {
       imageFrames: imageFrames,
       controlVideoFrames: controlVideoFrames,
       maskVideoFrames: maskVideoFrames,
+      refinerGuidanceScale: refinerGuidanceScale,
       mask: mask,
       hints: hints,
       cancellationBridge: cancellationBridge,
@@ -234,6 +242,7 @@ extension MediaGenerationExecutionUtilities {
     imageFrames: [Data],
     controlVideoFrames: [Data]?,
     maskVideoFrames: [Data]?,
+    refinerGuidanceScale: Float? = nil,
     mask: Data? = nil,
     hints: [MediaGenerationExecutionHint] = [],
     cancellationBridge: MediaGenerationCancellationBridge?,
@@ -358,6 +367,7 @@ extension MediaGenerationExecutionUtilities {
         keywords: [],
         controlVideo: controlVideoTensor,
         maskVideo: maskVideoTensor,
+        refinerGuidanceScale: refinerGuidanceScale,
         cancellation: { cancel in
           cancellationBridge?.setCancellation(cancel)
         },

@@ -1068,6 +1068,9 @@ extension LocalImageGenerator {
     text: String, negativeText: String, configuration: GenerationConfiguration,
     fileMapping: [String: String], keywords: [String],
     controlVideo: Tensor<FloatType>?, maskVideo: Tensor<FloatType>?,
+    // ADR 0102 Amendment A "Arm B": refiner (low-noise expert) text guidance scale, distinct
+    // from configuration.guidanceScale (the base/high-noise value). nil = inherit, byte-exact.
+    refinerGuidanceScale: Float? = nil,
     cancellation: (@escaping () -> Void) -> Void,
     feedback:
       @escaping (ImageGeneratorSignpost, Set<ImageGeneratorSignpost>, Tensor<FloatType>?) ->
@@ -1078,6 +1081,7 @@ extension LocalImageGenerator {
       text: text, negativeText: negativeText, configuration: configuration,
       fileMapping: fileMapping, keywords: keywords,
       controlVideo: controlVideo, maskVideo: maskVideo,
+      refinerGuidanceScale: refinerGuidanceScale,
       cancellation: cancellation, feedback: feedback)
   }
 
@@ -1088,6 +1092,7 @@ extension LocalImageGenerator {
     text: String, negativeText: String, configuration: GenerationConfiguration,
     fileMapping: [String: String], keywords: [String],
     controlVideo: Tensor<FloatType>?, maskVideo: Tensor<FloatType>?,
+    refinerGuidanceScale: Float? = nil,
     cancellation: (@escaping () -> Void) -> Void,
     feedback:
       @escaping (ImageGeneratorSignpost, Set<ImageGeneratorSignpost>, Tensor<FloatType>?) ->
@@ -1190,6 +1195,7 @@ extension LocalImageGenerator {
         text: text, negativeText: negativeText, configuration: configuration,
         denoiserParameterization: denoiserParameterization, sampling: sampling,
         controlVideo: controlVideo, maskVideo: maskVideo,
+        refinerGuidanceScale: refinerGuidanceScale,
         cancellation: cancellation, feedback: feedback)
     }
     guard let mask = mask else {
@@ -3853,6 +3859,9 @@ extension LocalImageGenerator {
     colorCalibrationMask: Tensor<UInt8>? = nil,
     controlVideo: Tensor<FloatType>? = nil,
     maskVideo: Tensor<FloatType>? = nil,
+    // ADR 0102 Amendment A "Arm B": refiner (low-noise expert) text guidance scale, distinct
+    // from configuration.guidanceScale (the base/high-noise value). nil = inherit, byte-exact.
+    refinerGuidanceScale: Float? = nil,
     cancellation: (@escaping () -> Void) -> Void,
     feedback:
       @escaping (ImageGeneratorSignpost, Set<ImageGeneratorSignpost>, Tensor<FloatType>?)
@@ -4131,7 +4140,8 @@ extension LocalImageGenerator {
       guard ModelZoo.isCompatibleRefiner(modelVersion, refinerVersion: version) else { return nil }
       let mmdit = ModelZoo.MMDiTForModel($0)
       return Refiner(
-        start: configuration.refinerStart, filePath: ModelZoo.filePathForModelDownloaded($0),
+        start: configuration.refinerStart, guidanceScale: refinerGuidanceScale,
+        filePath: ModelZoo.filePathForModelDownloaded($0),
         externalOnDemand: externalOnDemand, version: ModelZoo.versionForModel($0),
         isQuantizedModel: ModelZoo.isQuantizedModel($0),
         isConsistencyModel: ModelZoo.isConsistencyModelForModel($0),

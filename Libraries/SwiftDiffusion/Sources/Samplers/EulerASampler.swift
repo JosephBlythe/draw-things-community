@@ -218,13 +218,48 @@ extension EulerASampler: Sampler {
       let refinerKickInStep =
         (startStep.integral..<endStep.integral).first { timestepAtStep($0) < refinerKickInThreshold }
         ?? endStep.integral
+      // LocalImageGenerator resolves a control's fractional guidanceStart/guidanceEnd into
+      // integer steps with floor() for the start and ceil() for the end (see
+      // LocalImageGenerator.swift ~2624-2625). Two wan-VACE controls configured with a shared
+      // handoff value (e.g. HIGH's guidanceEnd == LOW's guidanceStart == 0.85, the ADR 0102
+      // dual-file HIGH/LOW pairing) don't necessarily round to the same integer step: confirmed
+      // via probe, HIGH resolved to [0,7) and LOW to [6,8) for a shared 0.85 boundary at 8 steps
+      // — an accidental one-step straddle from the rounding asymmetry, not a deliberate crossfade.
+      // Wan2.2's high/low experts are separately-calibrated, non-blendable routes (confirmed
+      // externally — the model card and independent quantization studies both treat them as
+      // distinct branches, never averaged), and every dual-file HIGH/LOW VACE workflow found in
+      // the wild hands off at a single, non-overlapping split step, never a windowed blend — so
+      // the straddle is a rounding defect to remove, not a feature to preserve. Left unclipped, it
+      // also feeds the fixed-encoder vaceContext derivation (UNetFixedEncoder.swift's `.first`
+      // selection) and the compile-time block-weight merge (ControlModelLoader's first-open-
+      // store-wins) for the WHOLE refiner phase, not just the straddling step — both resolve to
+      // whichever control is listed first (HIGH), silently discarding LOW's weights and context
+      // for the entire phase, regardless of any per-step fix. Clip a straddling wan-VACE control's
+      // effective end back to refinerKickInStep wherever another wan-VACE control natively starts
+      // there (a designated handoff partner), so every consumer of these windows — fixed-encoder,
+      // compile, and the per-step application below — treats the split consistently as the clean
+      // handoff it was meant to be. No-op whenever there's no such partner (single full-window
+      // control recipes, 0–1 vace entries, are unaffected — there's nothing for them to hand off
+      // to, so their window is never clipped).
+      let isWanVACE: (ControlModel<FloatType>) -> Bool = {
+        $0.type == .controlnet && (version == .wan21_14b || version == .wan21_1_3b)
+      }
+      let hasLatePartner = injectedControls.contains {
+        isWanVACE($0.model) && $0.model.startStep >= refinerKickInStep
+      }
+      func effectiveEndStep(_ model: ControlModel<FloatType>) -> Int {
+        guard isWanVACE(model), hasLatePartner, model.startStep < refinerKickInStep,
+          model.endStep > refinerKickInStep
+        else { return model.endStep }
+        return refinerKickInStep
+      }
       // Half-open interval overlap against [phaseStart, phaseEnd): endStep is exclusive by this
       // codebase's own convention (see ControlModel's per-step `step < endStep` gate), so a
       // control ending exactly at a phase boundary belongs to the phase before it, not both.
       func controlsForPhase(
         _ phaseStart: Int, _ phaseEnd: Int
       ) -> [(model: ControlModel<FloatType>, hints: [([DynamicGraph.Tensor<FloatType>], Float)])] {
-        injectedControls.filter { $0.model.startStep < phaseEnd && phaseStart < $0.model.endStep }
+        injectedControls.filter { $0.model.startStep < phaseEnd && phaseStart < effectiveEndStep($0.model) }
       }
       let timesteps = (startStep.integral..<endStep.integral).map {
         let alphaCumprod: Double
@@ -302,10 +337,17 @@ extension EulerASampler: Sampler {
       }
       let referenceImageCount = referenceImages.count
       var controlNets = [Model?](repeating: nil, count: injectedControls.count)
+      // The main-model weight read (compileModel -> ControlModelLoader.loadMergedWeight) resolves
+      // each vace-prefixed parameter from the first open control store containing that key, and
+      // paired high/low VACE modules share identical key names — so the model list handed to the
+      // compile decides whose block weights the trunk gets. The fixed-encoder call above already
+      // receives the phase-filtered list; the compile must receive the same filtering or the
+      // second phase runs one module's fixed-side weights spliced with the other module's block
+      // weights. Same half-open window convention as controlsForPhase.
       let injectControlsAndAdapters = InjectControlsAndAdapters(
         injectControls: injectControls, injectT2IAdapters: injectT2IAdapters,
         injectAttentionKV: injectAttentionKV, injectIPAdapterLengths: injectIPAdapterLengths,
-        injectControlModels: injectedControls.map { $0.model })
+        injectControlModels: controlsForPhase(startStep.integral, refinerKickInStep).map { $0.model })
       if existingUNets[0] == nil {
         let firstTimestep =
           discretization.timesteps - discretization.timesteps / Float(sampling.steps) + 1
@@ -385,6 +427,12 @@ extension EulerASampler: Sampler {
         blur = nil
       }
       var refinerKickIn = refiner.map { (1 - $0.start) * discretization.timesteps } ?? -1
+      // ADR 0102 Amendment A "Arm B": per-phase text guidance scale. Starts as the base/
+      // high-noise textGuidanceScale; swaps to refiner.guidanceScale (if set) at the same
+      // kick-in point the refiner/unet swap below already computes. nil guidanceScale on
+      // Refiner keeps this pinned to textGuidanceScale for the whole run - byte-exact prior
+      // behavior when the new field is unset.
+      var effectiveTextGuidanceScale = textGuidanceScale
       var unets: [UNet?] = [unet]
       var currentModelVersion = version
       var indexOffset = startStep.integral
@@ -512,6 +560,12 @@ extension EulerASampler: Sampler {
           } else {
             newC = conditions
           }
+          let refinerInjectControlsAndAdapters = InjectControlsAndAdapters(
+            injectControls: injectControls, injectT2IAdapters: injectT2IAdapters,
+            injectAttentionKV: injectAttentionKV, injectIPAdapterLengths: injectIPAdapterLengths,
+            injectControlModels: controlsForPhase(refinerKickInStep, endStep.integral).map {
+              $0.model
+            })
           let _ = unet.compileModel(
             filePath: refiner.filePath, externalOnDemand: refiner.externalOnDemand,
             deviceProperties: deviceProperties,
@@ -519,7 +573,7 @@ extension EulerASampler: Sampler {
             dualAttentionLayers: refiner.dualAttentionLayers,
             upcastAttention: refiner.upcastAttention,
             usesFlashAttention: usesFlashAttention,
-            injectControlsAndAdapters: injectControlsAndAdapters,
+            injectControlsAndAdapters: refinerInjectControlsAndAdapters,
             lora: lora, isQuantizedModel: refiner.isQuantizedModel,
             canRunLoRASeparately: canRunLoRASeparately,
             inputs: xIn, t,
@@ -540,6 +594,7 @@ extension EulerASampler: Sampler {
             activationFfnScaling: refiner.activationFfnScaling,
             weightsCache: weightsCache)
           refinerKickIn = -1
+          effectiveTextGuidanceScale = refiner.guidanceScale ?? textGuidanceScale
           unets.append(unet)
         }
         let cNoise: Float
@@ -558,6 +613,29 @@ extension EulerASampler: Sampler {
           tokenLengthUncond: tokenLengthUncond, tokenLengthCond: tokenLengthCond,
           conditions: conditions, referenceImageCount: referenceImageCount,
           version: currentModelVersion, modifier: modifier, isCfgEnabled: isCfgEnabled)
+        // ControlModel.callAsFunction's out-of-window branch (guard step >= startStep && step <
+        // endStep else { ... }) disables a control by zeroing the shared vaceContext input IN
+        // PLACE for wan-VACE controlnets. That's correct disable behaviour for a control that's
+        // legitimately out of ITS OWN window; it's a stomp when a sibling that doesn't cover this
+        // step is still sitting in an unfiltered injectedControls and gets called anyway. Filter by
+        // containment against the current step i directly: a control is in play this step iff i
+        // falls inside its EFFECTIVE window — using effectiveEndStep rather than the raw
+        // model.endStep keeps this consistent with controlsForPhase above, so a straddling wan-
+        // VACE holdover is excluded from the per-step application the same way it's excluded from
+        // the fixed-encoder and compile-time control lists, rather than still firing here via its
+        // unclipped raw window. injectedControlsC/controlNets are built once against the full
+        // unfiltered injectedControls before the loop; filtering them here by the same index set
+        // (not renumbering) keeps every entry paired with its own conditioning tensor and
+        // controlNet slot. A control excluded this step simply isn't called — its controlNets slot
+        // is left as-is rather than nil'd, a minor resource-retention nuance, not a correctness
+        // one; flagged, not fixed.
+        let phaseIndices = injectedControls.indices.filter {
+          let model = injectedControls[$0].model
+          return i >= model.startStep && i < effectiveEndStep(model)
+        }
+        let phaseInjectedControls = phaseIndices.map { injectedControls[$0] }
+        let phaseInjectedControlsC = phaseIndices.map { injectedControlsC[$0] }
+        var phaseControlNets = phaseIndices.map { controlNets[$0] }
         let et: DynamicGraph.Tensor<FloatType>
         if version == .svdI2v, let textGuidanceVector = textGuidanceVector,
           let condAugFrames = condAugFrames
@@ -567,20 +645,22 @@ extension EulerASampler: Sampler {
             condAugFrames
           let injectedIPAdapters = ControlModel<FloatType>
             .injectedIPAdapters(
-              injecteds: injectedControls, step: i, version: unet.version,
-              usesFlashAttention: usesFlashAttention != .none, inputs: xIn, t, injectedControlsC,
+              injecteds: phaseInjectedControls, step: i, version: unet.version,
+              usesFlashAttention: usesFlashAttention != .none, inputs: xIn, t,
+              phaseInjectedControlsC,
               tokenLengthUncond: tokenLengthUncond, tokenLengthCond: tokenLengthCond,
               isCfgEnabled: isCfgEnabled, index: i - startStep.integral,
               mainUNetAndWeightMapper: unet.modelAndWeightMapper,
-              controlNets: &controlNets)
+              controlNets: &phaseControlNets)
           let injectedControlsAndAdapters = ControlModel<FloatType>
             .injectedControlsAndAdapters(
-              injecteds: injectedControls, step: i, version: unet.version,
-              usesFlashAttention: usesFlashAttention != .none, inputs: xIn, t, injectedControlsC,
+              injecteds: phaseInjectedControls, step: i, version: unet.version,
+              usesFlashAttention: usesFlashAttention != .none, inputs: xIn, t,
+              phaseInjectedControlsC,
               tokenLengthUncond: tokenLengthUncond, tokenLengthCond: tokenLengthCond,
               isCfgEnabled: isCfgEnabled, index: i - startStep.integral,
               mainUNetAndWeightMapper: unet.modelAndWeightMapper,
-              controlNets: &controlNets)
+              controlNets: &phaseControlNets)
           let cCond = Array(conditions[0..<(1 + (conditions.count - 1) / 2)])
           var etCond = unet(
             timestep: cNoise, inputs: xIn, t, cCond, extraProjection: extraProjection,
@@ -589,7 +669,7 @@ extension EulerASampler: Sampler {
             step: i, tokenLengthUncond: tokenLengthUncond,
             tokenLengthCond: tokenLengthCond, isCfgEnabled: isCfgEnabled,
             tiledDiffusion: tiledDiffusion,
-            controlNets: &controlNets)
+            controlNets: &phaseControlNets)
           let alpha =
             0.001 * sharpness * (discretization.timesteps - timestep)
             / discretization.timesteps
@@ -603,7 +683,7 @@ extension EulerASampler: Sampler {
               step: i, tokenLengthUncond: tokenLengthUncond,
               tokenLengthCond: tokenLengthCond, isCfgEnabled: isCfgEnabled,
               tiledDiffusion: tiledDiffusion,
-              controlNets: &controlNets)
+              controlNets: &phaseControlNets)
             if let blur = blur {
               let etCondDegraded = blur(inputs: etCond)[0].as(of: FloatType.self)
               etCond = Functional.add(
@@ -630,20 +710,22 @@ extension EulerASampler: Sampler {
           }
           let injectedIPAdapters = ControlModel<FloatType>
             .injectedIPAdapters(
-              injecteds: injectedControls, step: i, version: unet.version,
-              usesFlashAttention: usesFlashAttention != .none, inputs: xIn, t, injectedControlsC,
+              injecteds: phaseInjectedControls, step: i, version: unet.version,
+              usesFlashAttention: usesFlashAttention != .none, inputs: xIn, t,
+              phaseInjectedControlsC,
               tokenLengthUncond: tokenLengthUncond, tokenLengthCond: tokenLengthCond,
               isCfgEnabled: isCfgEnabled, index: i - startStep.integral,
               mainUNetAndWeightMapper: unet.modelAndWeightMapper,
-              controlNets: &controlNets)
+              controlNets: &phaseControlNets)
           let injectedControlsAndAdapters = ControlModel<FloatType>
             .injectedControlsAndAdapters(
-              injecteds: injectedControls, step: i, version: unet.version,
-              usesFlashAttention: usesFlashAttention != .none, inputs: xIn, t, injectedControlsC,
+              injecteds: phaseInjectedControls, step: i, version: unet.version,
+              usesFlashAttention: usesFlashAttention != .none, inputs: xIn, t,
+              phaseInjectedControlsC,
               tokenLengthUncond: tokenLengthUncond, tokenLengthCond: tokenLengthCond,
               isCfgEnabled: isCfgEnabled, index: i - startStep.integral,
               mainUNetAndWeightMapper: unet.modelAndWeightMapper,
-              controlNets: &controlNets)
+              controlNets: &phaseControlNets)
           let etOut = unet(
             timestep: cNoise, inputs: xIn, t, conditions, extraProjection: extraProjection,
             injectedControlsAndAdapters: injectedControlsAndAdapters,
@@ -651,16 +733,22 @@ extension EulerASampler: Sampler {
             step: i, tokenLengthUncond: tokenLengthUncond,
             tokenLengthCond: tokenLengthCond, isCfgEnabled: isCfgEnabled,
             tiledDiffusion: tiledDiffusion,
-            controlNets: &controlNets)
+            controlNets: &phaseControlNets)
           let alpha =
             0.001 * sharpness * (discretization.timesteps - timestep)
             / discretization.timesteps
           et = applyCfg(
             etOut: etOut, blur: blur, batchSize: batchSize, startHeight: startHeight,
             startWidth: startWidth, channels: channels, isCfgEnabled: isCfgEnabled,
-            textGuidanceScale: textGuidanceScale, imageGuidanceScale: imageGuidanceScale,
+            textGuidanceScale: effectiveTextGuidanceScale, imageGuidanceScale: imageGuidanceScale,
             alpha: alpha, modifier: modifier, step: i, isBatchEnabled: isBatchEnabled,
             cfgZeroStar: cfgZeroStar)
+        }
+        // Write this step's (possibly newly-built or newly-retired) controlNet instances back
+        // into the persistent, full-sized array by original index, so the next step's phase
+        // filter starts from up-to-date state instead of rebuilding from nil every step.
+        for (offset, index) in phaseIndices.enumerated() {
+          controlNets[index] = phaseControlNets[offset]
         }
         let sigmaUp =
           isAncestral

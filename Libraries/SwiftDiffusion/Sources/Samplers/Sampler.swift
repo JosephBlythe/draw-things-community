@@ -185,6 +185,11 @@ public enum SamplerError: Error {
 
 public struct Refiner: Equatable {
   public var start: Float
+  // Per-phase text guidance scale for the refiner (low-noise expert) pass, distinct from
+  // the base/high-noise expert's textGuidanceScale. nil = inherit textGuidanceScale for the
+  // whole run (prior behavior, byte-exact). ADR 0102 Amendment A "Arm B": undistilled HIGH
+  // needs real cfg to read the VACE guide; LOW (already lightning-distilled) keeps cfg 1.
+  public var guidanceScale: Float?
   public var filePath: String
   public var externalOnDemand: Bool
   public var version: ModelVersion
@@ -202,7 +207,8 @@ public struct Refiner: Equatable {
   public var activationFfnScaling: [Int: Int]
   // We probably need to copy all the rest in sampler over, but for now, we will just ignore.
   public init(
-    start: Float, filePath: String, externalOnDemand: Bool, version: ModelVersion,
+    start: Float, guidanceScale: Float? = nil, filePath: String, externalOnDemand: Bool,
+    version: ModelVersion,
     isQuantizedModel: Bool, isConsistencyModel: Bool, qkNorm: Bool, dualAttentionLayers: [Int],
     distilledGuidanceLayers: Int, upcastAttention: Bool, builtinLora: Bool, isBF16: Bool,
     activationQkScaling: [Int: Int], activationProjScaling: [Int: Int],
@@ -210,6 +216,7 @@ public struct Refiner: Equatable {
     activationFfnScaling: [Int: Int]
   ) {
     self.start = start
+    self.guidanceScale = guidanceScale
     self.filePath = filePath
     self.externalOnDemand = externalOnDemand
     self.version = version
