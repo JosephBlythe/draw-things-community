@@ -710,10 +710,15 @@ extension ControlModel {
                 for channel in 0..<64 {
                   let dy = channel / 8
                   let dx = channel % 8
+                  // The alias offset is resolved against the ALIAS strides, not the
+                  // source layout, so a (dy, dx) start cannot be written as a per-dimension
+                  // offset here — the row and column strides are already the 8-step ones.
+                  // The last dimension has stride 1, so the whole start offset is carried
+                  // there: dy rows and dx columns into the frame.
                   let subSampled = reduced.reshaped(
                     format: .NHWC,
                     shape: TensorShape([latentFrames, latentHeight, latentWidth, 1]),
-                    offset: TensorShape([0, dy, dx, 0]),
+                    offset: TensorShape([0, 0, 0, dy * startWidth + dx]),
                     strides: TensorShape([startHeight * startWidth, startWidth * 8, 8, 1])
                   ).copied()
                   slab[
