@@ -498,11 +498,11 @@ extension ControlModel {
     graph: DynamicGraph, inputs: [(hint: DynamicGraph.Tensor<FloatType>, weight: Float)],
     controlVideo: DynamicGraph.Tensor<FloatType>? = nil,
     maskVideo: DynamicGraph.Tensor<FloatType>? = nil,
-    // Number of leading latent blocks the caller's mask marks as retained (black). The
-    // mask slab below is written per latent frame, so the caller's per-frame intent has to
-    // arrive as a block count; the mask tensor itself is on device by this point and is
-    // consumed only by elementwise pixel-lane multiplies. Default 0 reproduces the prior
-    // behaviour exactly for every existing caller.
+    // Number of leading latent blocks the caller's mask marks as retained (black). This
+    // governs the PIXEL prefix only — which leading frames hold the conditioning image
+    // rather than the control video. The latent mask slab is packed from the mask tensor
+    // itself and needs no count. Default 0 reproduces the prior behaviour exactly for every
+    // existing caller.
     maskRetainedBlocks: Int = 0,
     cancellation: (@escaping () -> Void) -> Void
   )
@@ -597,6 +597,9 @@ extension ControlModel {
             // prior `inactivePixels = frames`, `reactivePixels = zeros(frames)` shape.
             var inactivePixels = frames
             var reactivePixels = frames
+            // Latent mask slab packed from a caller mask, when one is supplied. Nil keeps
+            // the uniform per-block fill every existing caller relies on.
+            var maskSlab: DynamicGraph.Tensor<FloatType>? = nil
             if controlVideoTensor != nil || maskVideoTensor != nil {
               let cv = controlVideoTensor ?? frames
               let frameCount = frames.shape[0]
@@ -661,6 +664,64 @@ extension ControlModel {
                 // Reactive derives from the un-multiplied control pixels so the subject
                 // signal is not double-attenuated by the bg mask above.
                 reactivePixels = cvClamped .* mv3
+                // Pack the caller mask into the 64-channel latent slab rather than filling
+                // it uniformly. The channel count is an 8x8 spatial unshuffle of each latent
+                // block, so a mask covering part of a frame can be expressed exactly: the
+                // pixel at offset (dy, dx) inside a block lands in channel dy * 8 + dx. A
+                // uniform fill can only carry a whole-canvas generate flag, which is correct
+                // for a mask that marks whole frames and wrong for one that marks a region.
+                let latentHeight = startHeight / 8
+                let latentWidth = startWidth / 8
+                let latentFrames = batchSize - refs.count
+                // Step 1, TEMPORAL: reduce the pixel frames of each latent block to one
+                // mask. Wan packs one pixel frame into block 0 and four into every block
+                // after it, and the reduction is a UNION rather than a sample: a texel that
+                // must be generated in any frame of a block cannot be retained for the whole
+                // block. Computed as 1 - prod(1 - m) because that needs only the elementwise
+                // ops available here; exact for the binary masks in use, and never below the
+                // max for a soft one.
+                let frameOnes = graph.variable(
+                  .GPU(0), .NHWC(1, startHeight, startWidth, 1), of: FloatType.self)
+                frameOnes.full(1)
+                var reduced = graph.variable(
+                  .GPU(0), .NHWC(latentFrames, startHeight, startWidth, 1), of: FloatType.self)
+                reduced.full(0)
+                for block in 0..<latentFrames {
+                  let start = block == 0 ? 0 : (block - 1) * 4 + 1
+                  let end = min(start + (block == 0 ? 1 : 4), frameCount)
+                  guard start < end else { break }
+                  var complement = frameOnes
+                  for f in start..<end {
+                    let frameMask = mvClamped[
+                      f..<(f + 1), 0..<startHeight, 0..<startWidth, 0..<1
+                    ].copied()
+                    complement = complement .* (frameOnes - frameMask)
+                  }
+                  reduced[block..<(block + 1), 0..<startHeight, 0..<startWidth, 0..<1] =
+                    frameOnes - complement
+                }
+                // Step 2, SPATIAL: unshuffle each 8x8 pixel block into the 64 channels. Read
+                // as a strided alias per sub-position rather than a reshape-and-permute:
+                // reshaping a 4-D variable through a 5-D intermediate is not expressible
+                // here, and a strided view is what the permute would have produced anyway.
+                var slab = graph.variable(
+                  .GPU(0), .NHWC(latentFrames, latentHeight, latentWidth, 64), of: FloatType.self)
+                slab.full(0)
+                for channel in 0..<64 {
+                  let dy = channel / 8
+                  let dx = channel % 8
+                  let subSampled = reduced.reshaped(
+                    format: .NHWC,
+                    shape: TensorShape([latentFrames, latentHeight, latentWidth, 1]),
+                    offset: TensorShape([0, dy, dx, 0]),
+                    strides: TensorShape([startHeight * startWidth, startWidth * 8, 8, 1])
+                  ).copied()
+                  slab[
+                    0..<latentFrames, 0..<latentHeight, 0..<latentWidth,
+                    channel..<(channel + 1)
+                  ] = subSampled
+                }
+                maskSlab = slab
               }
             }
             var inactive: DynamicGraph.Tensor<FloatType>
@@ -712,23 +773,28 @@ extension ControlModel {
             vaceLatents[
               refs.count..<batchSize, 0..<(startHeight / 8), 0..<(startWidth / 8), 16..<32] =
               reactive
-            // Inactive area set mask to 0. The rest are 1s. With a caller mask the slab
-            // follows the caller: leading latent blocks the caller marked retained (black)
-            // keep slab 0, the rest generate. An all-white mask yields a retained count of
-            // 0 and so reproduces the previous unconditional fill exactly. The firstFrames
-            // retention rule still applies only when the caller supplied no mask, since in
-            // that case the caller expressed no intent to override. Note: the slab is
-            // filled uniformly per latent frame; spatially-varying caller masks are
-            // approximated by their per-frame coverage — exact for the binary uniform masks
-            // in use.
-            let retainedBlocks =
-              maskVideoTensor == nil
-              ? (firstFrames > 0 ? (firstFrames - 1) / 4 + 1 : 0)
-              : min(max(maskRetainedBlocks, 0), batchSize - refs.count)
-            vaceLatents[
-              (refs.count + retainedBlocks)..<batchSize,
-              0..<(startHeight / 8), 0..<(startWidth / 8), 32..<96
-            ].full(1)
+            // Inactive area set mask to 0. The rest are 1s. With a caller mask the slab is
+            // the packed mask itself: white generates, black retains, per latent block and
+            // per position within it. An all-white mask packs to all ones and so reproduces
+            // the previous unconditional fill exactly, and a mask marking whole leading
+            // frames black packs to zeroed leading blocks, which is the retained prefix
+            // expressed as data. The firstFrames retention rule still applies only when the
+            // caller supplied no mask, since in that case the caller expressed no intent to
+            // override.
+            if let maskSlab = maskSlab {
+              // A caller mask now writes the slab verbatim, per latent block AND per
+              // position. A block the mask leaves wholly black packs to zeros and is
+              // retained, which is the prefix rule arriving as data rather than as a count.
+              vaceLatents[
+                refs.count..<batchSize, 0..<(startHeight / 8), 0..<(startWidth / 8), 32..<96
+              ] = maskSlab
+            } else {
+              let retainedBlocks = firstFrames > 0 ? (firstFrames - 1) / 4 + 1 : 0
+              vaceLatents[
+                (refs.count + retainedBlocks)..<batchSize,
+                0..<(startHeight / 8), 0..<(startWidth / 8), 32..<96
+              ].full(1)
+            }
             return [[vaceLatents]]
           }
         case .auraflow, .hiDreamI1, .hiDreamO1, .hunyuanVideo, .kandinsky21, .pixart, .sd3,
